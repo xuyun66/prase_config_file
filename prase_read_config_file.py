@@ -96,8 +96,8 @@ TAG_MAP = OrderedDict([
     (0x806E, ("扩展开关C", "int")),
     (0x8208, ("扩展开关D", "int")),
     (0x8217, ("扩展开关E", "int")),
-    (0x8209, ("扩展配置块", "hex")),
-    (0x81A4, ("扩展参数1", "int")),
+    (0x8209, ("接地参数", "hex")),
+    (0x81A4, ("本地判模式", "int")),
     (0x821A, ("扩展参数2", "int")),
     (0x821B, ("扩展参数3", "int")),
     (0x8004, ("扩展参数4", "int")),
@@ -121,7 +121,7 @@ TAG_MAP = OrderedDict([
     (0x81A3, ("扩展参数20", "int")),
     (0x81D4, ("扩展参数21", "int")),
     (0x8211, ("扩展参数22", "int")),
-    (0x820F, ("扩展参数23", "int")),
+    (0x820F, ("录波启动阈值", "int")),
     (0x820D, ("扩展参数24", "int")),
     (0x820E, ("扩展参数25", "int")),
     (0x8218, ("扩展参数26", "int")),
@@ -278,12 +278,62 @@ def get_column_name(tag):
     return "0x%04X" % tag
 
 
+# 合法的 TAG 高位字节集合（用于在无明确 TLV 长度的格式中识别版本号起始位置）
+VALID_TAG_HIGH = (0x00, 0x80, 0x81, 0x82, 0x90)
+
+
+def detect_layout(data, filename):
+    """
+    探测配置文件布局，返回字典：
+        tlv_start         : TLV 区起始偏移
+        tlv_parse_limit   : TLV 解析允许的末端偏移（不可越过）
+        version_start     : 版本号起始偏移；为 None 时由 TLV 解析终止位置决定
+        version_end       : 版本号末端偏移
+        use_tag_boundary  : 是否启用 TAG 高位字节合法性检查来定位版本号起始
+    返回 None 表示文件格式不识别。
+    """
+    # 格式 A：带 6B 协议帧头  (0x5A xx xx xx xx xx | AA 55 AA 55 | TLV长度 | TLV | 版本号 | 校验)
+    if (len(data) >= 14
+            and byte_at(data, 0) == 0x5A
+            and data[6:10] == b"\xAA\x55\xAA\x55"):
+        tlv_length = struct.unpack(">H", data[10:12])[0]
+        tlv_start = 12
+        tlv_parse_limit = tlv_start + tlv_length
+        return {
+            "tlv_start": tlv_start,
+            "tlv_parse_limit": tlv_parse_limit,
+            "version_start": tlv_parse_limit,  # 长度字段精确指出 TLV 末尾
+            "version_end": len(data) - 2,
+            "use_tag_boundary": False,
+        }
+
+    # 格式 B：无 6B 协议帧头 (55 AA 55 AA | 标志(1B) | TLV+版本号总长(2B) | TLV+版本号 | 校验)
+    if len(data) >= 9 and data[0:4] == b"\x55\xAA\x55\xAA":
+        combined_length = struct.unpack(">H", data[5:7])[0]
+        tlv_start = 7
+        section_end = tlv_start + combined_length
+        # 防止长度字段越界
+        if section_end > len(data) - 2:
+            section_end = max(tlv_start, len(data) - 2)
+        return {
+            "tlv_start": tlv_start,
+            "tlv_parse_limit": section_end,
+            "version_start": None,  # 由 TLV 解析终止位置决定
+            "version_end": section_end,
+            "use_tag_boundary": True,
+        }
+
+    print("[警告] 无法识别的配置文件帧头，跳过: %s" % filename)
+    return None
+
+
 def parse_cfg_file(filepath):
     """
     解析单个 _s.cfg 文件。
     返回 (tlv_dict, version_str) 或 None（解析失败时）。
-    tlv_dict: {tag: decoded_value_string, ...}
-    对于重复TAG，值用分号拼接。
+    兼容两种文件布局：
+      - 带 6B 协议帧头（0x5A 开头，4B 帧头为 AA 55 AA 55）
+      - 无 6B 协议帧头（4B 帧头为 55 AA 55 AA，长度字段同时覆盖 TLV 与版本号）
     """
     with open(filepath, "rb") as f:
         data = f.read()
@@ -291,33 +341,32 @@ def parse_cfg_file(filepath):
     filename = os.path.basename(filepath)
 
     # 文件过小
-    if len(data) < 14:
+    if len(data) < 9:
         print("[警告] 文件过小，跳过: %s" % filename)
         return None
 
-    # 校验协议标识
-    if byte_at(data, 0) != 0x5A:
-        print("[警告] 协议标识不是0x5A，跳过: %s" % filename)
+    layout = detect_layout(data, filename)
+    if layout is None:
         return None
 
-    # 校验配置帧头
-    if data[6:10] != b"\xAA\x55\xAA\x55":
-        print("[警告] 配置帧头不是AA55AA55，跳过: %s" % filename)
-        return None
-
-    # TLV数据长度
-    tlv_length = struct.unpack(">H", data[10:12])[0]
-    tlv_start = 12
-    tlv_end = tlv_start + tlv_length
+    tlv_start = layout["tlv_start"]
+    tlv_parse_limit = layout["tlv_parse_limit"]
+    use_tag_boundary = layout["use_tag_boundary"]
 
     # 解析TLV
     tlv_dict = OrderedDict()
     offset = tlv_start
-    while offset + 4 <= tlv_end:
+    while offset + 4 <= tlv_parse_limit:
+        # 无明确 TLV 长度的格式：通过 TAG 高位合法性判断是否已进入版本号区段
+        if use_tag_boundary:
+            tag_hi = byte_at(data, offset)
+            if tag_hi not in VALID_TAG_HIGH:
+                break
+
         tag = struct.unpack(">H", data[offset:offset + 2])[0]
         tlen = struct.unpack(">H", data[offset + 2:offset + 4])[0]
 
-        if offset + 4 + tlen > len(data):
+        if offset + 4 + tlen > tlv_parse_limit:
             print("[警告] TLV越界，停止解析当前文件: %s (TAG=0x%04X, offset=%d)"
                   % (filename, tag, offset))
             break
@@ -337,10 +386,15 @@ def parse_cfg_file(filepath):
 
         offset += 4 + tlen
 
-    # 提取版本号：TLV区之后、校验(末尾2字节)之前
+    # 提取版本号：TLV 区结束之后、校验之前
+    version_start = layout["version_start"]
+    if version_start is None:
+        version_start = offset
+    version_end = layout["version_end"]
+
     version_str = ""
-    if tlv_end < len(data) - 2:
-        version_bytes = data[tlv_end:len(data) - 2]
+    if version_start < version_end:
+        version_bytes = data[version_start:version_end]
         try:
             version_str = version_bytes.decode("ascii").strip("\x00").strip()
         except (UnicodeDecodeError, ValueError):
